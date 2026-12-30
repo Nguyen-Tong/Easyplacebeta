@@ -1,0 +1,151 @@
+name: Build EasyPlace Engine (Fabric 1.21.11)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      target_file:
+        description: "Ten file .zip hoac build.gradle muon build (de trong = tu chon moi nhat)"
+        required: false
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Locate newest project or zip
+        id: locate
+        shell: bash
+        env:
+          TARGET_FILE: ${{ github.event.inputs.target_file }}
+        run: |
+          set -e
+          CANDIDATES=()
+
+          add_candidate() {
+            local f="$1"
+            f="${f#./}"
+            [ -f "$f" ] || return 0
+            if [ ${#CANDIDATES[@]} -gt 0 ]; then
+              for existing in "${CANDIDATES[@]}"; do
+                [ "$existing" = "$f" ] && return 0
+              done
+            fi
+            CANDIDATES+=("$f")
+          }
+
+          if [ -n "$TARGET_FILE" ]; then
+            add_candidate "$TARGET_FILE"
+          fi
+
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              *.zip|build.gradle|build.gradle.kts|*/build.gradle|*/build.gradle.kts)
+                add_candidate "$f"
+                ;;
+            esac
+          done < <(git -c core.quotepath=false show --pretty="" --name-only HEAD 2>/dev/null || true)
+
+          while IFS=$'\t' read -r ts f; do
+            [ -z "$f" ] && continue
+            add_candidate "$f"
+          done < <(
+            find . -maxdepth 4 -not -path './.git/*' -not -path './_extracted*' \
+              \( -name "*.zip" -o -name "build.gradle" -o -name "build.gradle.kts" \) \
+              -print | while IFS= read -r path; do
+                clean="${path#./}"
+                ts=$(git -c core.quotepath=false log -1 --format=%ct -- "$clean" 2>/dev/null || echo 0)
+                printf '%s\t%s\n' "${ts:-0}" "$clean"
+              done | sort -t $'\t' -k1,1nr
+          )
+
+          FOUND=""
+          SELECTED=""
+          i=0
+
+          if [ ${#CANDIDATES[@]} -gt 0 ]; then
+            for cand in "${CANDIDATES[@]}"; do
+              case "$cand" in
+                *.zip)
+                  i=$((i + 1))
+                  DIR="_extracted_$i"
+                  mkdir -p "$DIR"
+                  echo "Kiem tra zip: $cand"
+                  unzip -qo "$cand" -d "$DIR" || continue
+                  HIT=$(find "$DIR" -maxdepth 4 \( -name "build.gradle" -o -name "build.gradle.kts" \) | head -n 1 || true)
+                  if [ -n "$HIT" ]; then
+                    FOUND="$HIT"
+                    SELECTED="$cand"
+                    break
+                  fi
+                  ;;
+                build.gradle|build.gradle.kts|*/build.gradle|*/build.gradle.kts)
+                  FOUND="$cand"
+                  SELECTED="$cand"
+                  break
+                  ;;
+              esac
+            done
+          fi
+
+          if [ -z "$FOUND" ]; then
+            echo "Danh sach file hien co trong repo:"
+            ls -la
+            echo "::error::Khong tim thay build.gradle trong repo hoac cac file zip."
+            exit 1
+          fi
+
+          echo "Chon build tu: $SELECTED -> $FOUND"
+          echo "project_dir=$(dirname "$FOUND")" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Gradle 9.4.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.4.0'
+
+      - name: Build Mod JAR
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: gradle build --no-daemon --stacktrace
+
+      - name: Verify built JARs
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          ls -lh build/libs/
+          mkdir -p build/release
+          for f in build/libs/*.jar; do
+            [ -e "$f" ] || continue
+            case "$f" in
+              *-sources.jar|*-dev.jar) continue ;;
+              *) cp "$f" build/release/ ;;
+            esac
+          done
+          ls -lh build/release/
+
+      - name: Upload Mod Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: easyplace-engine-1.21.11
+          path: ${{ steps.locate.outputs.project_dir }}/build/release/*.jar
+          retention-days: 7
+          if-no-files-found: error
